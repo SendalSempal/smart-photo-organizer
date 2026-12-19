@@ -15,7 +15,7 @@ except ImportError:
     rawpy = None
 
 FOLDER_INPUT = Path("sample_photos")
-FOLDER_OUTPUT = Path("output_v1.1")
+FOLDER_OUTPUT = Path("output_v1.2")
 EKSTENSI_DIDUKUNG = {".jpg", ".jpeg", ".nef"}
 
 UKURAN_GRID = 6
@@ -23,7 +23,9 @@ TARGET_LEBAR = 1000
 
 BATAS_GELAP = 45
 BATAS_TAJAM = 35
-
+BATAS_CLIP_GELAP = 25.0    
+BATAS_CLIP_TERANG = 5.0    
+MODE_SORTIR = "tanggal"
 
 def konversi_float(nilai, digit=None):
     if nilai is None:
@@ -110,7 +112,7 @@ def baca_gamber_cv(path_foto):
 def analisis_visual(path_foto, iso = None,  ukuran_grid=UKURAN_GRID, target_lebar=TARGET_LEBAR):
     img = baca_gamber_cv(path_foto)
     if img is None:
-        return None, None, None, None
+        return None, None, None, None, None, None
 
     h, w = img.shape[:2]
     if w > target_lebar:
@@ -120,6 +122,8 @@ def analisis_visual(path_foto, iso = None,  ukuran_grid=UKURAN_GRID, target_leba
     gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
     kecerahan = round(float(gray.mean()), 2)
     kontras = round(float(gray.std()), 2)
+    shadow_clip = round(float((gray <= 5).mean() * 100), 2)
+    highlight_clip = round(float((gray >= 250).mean() * 100), 2)
 
     ksize = (5,5) if (isinstance(iso, (int, float)) and iso >= 1600) else (3, 3)
     gray_halus = cv2.GaussianBlur(gray, ksize, 0)
@@ -131,7 +135,7 @@ def analisis_visual(path_foto, iso = None,  ukuran_grid=UKURAN_GRID, target_leba
         gx = cv2.Sobel(gray_halus, cv2.CV_64F, 1, 0, ksize=3)
         gy = cv2.Sobel(gray_halus, cv2.CV_64F, 0, 1, ksize=3)
         skor_sobel = (gx**2 + gy**2).mean()
-        return round(float(skor_lap), 2), round(float(skor_sobel), 2), kecerahan, kontras
+        return round(float(skor_lap), 2), round(float(skor_sobel), 2), kecerahan, kontras, shadow_clip, highlight_clip
 
     skor_lap_kotak = []
     skor_sobel_kotak = []
@@ -146,7 +150,7 @@ def analisis_visual(path_foto, iso = None,  ukuran_grid=UKURAN_GRID, target_leba
 
     lap_top3 = float(np.mean(sorted(skor_lap_kotak, reverse=True)[:3]))
     sobel_top3 = float(np.mean(sorted(skor_sobel_kotak, reverse=True)[:3]))
-    return round(lap_top3, 2), round(sobel_top3, 2), kecerahan, kontras
+    return round(lap_top3, 2), round(sobel_top3, 2), kecerahan, kontras, shadow_clip, highlight_clip
 
 def tentukan_label(baris):
     skor = baris["skor_tajam"]
@@ -154,6 +158,8 @@ def tentukan_label(baris):
     shutter = baris["shutter_s"]
     focal = baris["focal_mm"]
     aperture = baris["aperture"]
+    highlight_clip = baris["highlight_clip_pct"]
+    shadow_clip = baris["shadow_clip_pct"]
 
     if skor is None:
         return "GAGAL_BACA"
@@ -164,13 +170,18 @@ def tentukan_label(baris):
     if shutter is not None and focal is not None and focal > 0:
         if shutter > (1.0 / focal):
             return "RISIKO_SHAKE"
+        
+    if highlight_clip is not None and highlight_clip >= BATAS_CLIP_TERANG:
+        return "CEK_OVEREXPOSED"
 
-    if kecerahan is not None and kecerahan < BATAS_GELAP:
+    if (kecerahan is not None and kecerahan < BATAS_GELAP) or (
+        shadow_clip is not None and shadow_clip >= BATAS_CLIP_GELAP
+    ):
         return "CEK_GELAP"
 
     if skor < BATAS_TAJAM:
         return "CEK_BLUR"
-
+    
     return "AMAN"
 
 
@@ -180,10 +191,21 @@ def ekstrak_bulan(tanggal_foto):
     return "tanpa_tanggal"
 
 
-def salin_terorganisir(df, folder_tujuan):
+def ekstrak_lensa(focal_mm, aperture):
+    if pd.isna(focal_mm) and pd.isna(aperture):
+        return "lensa_tidak_diketahui"
+    focal_str = f"{int(round(focal_mm))}mm" if pd.notna(focal_mm) else "xxmm"
+    ap_str = f"f{aperture:.1f}" if pd.notna(aperture) else "fxx"
+    return f"{focal_str}_{ap_str}"
+
+
+def salin_terorganisir(df, folder_tujuan, mode=MODE_SORTIR):
     for _, baris in df.iterrows():
-        bulan = ekstrak_bulan(baris["tanggal_foto"])
-        folder_target = folder_tujuan / bulan / baris["label"]
+        if mode == "lensa":
+            grup = ekstrak_lensa(baris["focal_mm"], baris["aperture"])
+        else:
+            grup = ekstrak_bulan(baris["tanggal_foto"])
+        folder_target = folder_tujuan / grup / baris["label"]
         folder_target.mkdir(parents=True, exist_ok=True)
         shutil.copy2(baris["path_asal"], folder_target / baris["nama_file"])
 
@@ -200,6 +222,7 @@ def buat_grafik_ringkasan(df, path_simpan):
         "CEK_GELAP": "#8e44ad",
         "CEK_BLUR": "#e74c3c",
         "GAGAL_BACA": "#7f8c8d",
+        "CEK_OVEREXPOSED": "#f1c40f",
     }
         
     df_urut = df_valid.sort_values("skor_tajam")
@@ -209,8 +232,8 @@ def buat_grafik_ringkasan(df, path_simpan):
 
     warna_batang = [warna_label.get(lbl, "#7f8c8d") for lbl in df_urut["label"]]
     axes[0].barh(df_urut["nama_file"], df_urut["skor_tajam"], color=warna_batang)
-    axes[0].set_title(f"Skor Ketajaman (Grid {UKURAN_GRID}x{UKURAN_GRID} + Blur 3x3)")
-    axes[0].set_xlabel("Skor Laplacian Maksimum")
+    axes[0].set_title(f"Skor Ketajaman (Grid {UKURAN_GRID}x{UKURAN_GRID} + ISO-Adaptive Blur)")
+    axes[0].set_xlabel("Skor Laplacian (Rata-Rata Top-3)")
     axes[0].grid(axis="x", alpha=0.3)
 
     for lbl, grup in df_valid.groupby("label"):
@@ -257,11 +280,13 @@ def main():
 
     for path_foto in daftar_file:
         baris = baca_exif(path_foto)
-        skor, skor_sobel, kecerahan, kontras = analisis_visual(path_foto, iso=baris["iso"])
+        skor, skor_sobel, kecerahan, kontras, shadow_clip, highlight_clip = analisis_visual(path_foto, iso=baris["iso"])
         baris["skor_tajam"] = skor
         baris["skor_sobel"] = skor_sobel
         baris["kecerahan"] =  kecerahan
         baris["kontras"] = kontras
+        baris["shadow_clip_pct"] = shadow_clip
+        baris["highlight_clip_pct"] = highlight_clip
         baris["label"] = tentukan_label(baris)
         hasil.append(baris)
 
@@ -272,8 +297,9 @@ def main():
 
     kolom_csv = [
         "nama_file", "ekstensi", "kamera", "tanggal_foto",
-        "iso", "focal_mm", "shutter_s", "aperture",
-        "kecerahan", "kontras", "skor_tajam", "skor_sobel", "label",
+    "iso", "focal_mm", "shutter_s", "aperture",
+    "kecerahan", "kontras", "shadow_clip_pct", "highlight_clip_pct",
+    "skor_tajam", "skor_sobel", "label",
     ]
 
     df[kolom_csv].sort_values("skor_tajam", na_position="last").to_csv(
@@ -289,8 +315,9 @@ def main():
     print(df["label"].value_counts().to_string())
     print("\nTabel ringkasan:")
     kolom_tampil = [
-        "nama_file", "iso", "aperture", "kecerahan", "kontras",
-        "skor_tajam", "skor_sobel", "label",
+        "nama_file", "iso", "aperture", "kecerahan",
+    "shadow_clip_pct", "highlight_clip_pct",
+    "skor_tajam", "label",
     ]
     print(df[kolom_tampil].sort_values("skor_tajam", na_position="last").to_string(index=False))
     print(f"\nHasil tersimpan di: {FOLDER_OUTPUT.resolve()}")
