@@ -1,0 +1,6 @@
+.venv/
+__pycache__/
+sample_photos/
+output_v1/
+output_v1_1/
+*.pyc
